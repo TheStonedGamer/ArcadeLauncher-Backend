@@ -136,6 +136,7 @@ async fn main() -> Result<()> {
         .route("/api/search", get(api_search))
         .route("/api/requests", get(api_list_requests).post(api_create_request))
         .route("/api/requests/:id/vote", post(api_vote))
+        .route("/api/requests/:id/rating", post(api_rate))
         .route("/api/requests/:id/status", post(api_status))
         .with_state(state)
         .layer(tower_http::trace::TraceLayer::new_for_http());
@@ -176,6 +177,17 @@ async fn ensure_schema(db: &Pool) -> Result<()> {
             request_id BIGINT NOT NULL,
             user_id BIGINT NOT NULL,
             created_at BIGINT NOT NULL,
+            PRIMARY KEY (request_id, user_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"#,
+    )
+    .await?;
+    c.query_drop(
+        r#"CREATE TABLE IF NOT EXISTS request_ratings (
+            request_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            stars TINYINT NOT NULL,
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL,
             PRIMARY KEY (request_id, user_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"#,
     )
@@ -472,7 +484,7 @@ async fn igdb_search(http: &Client, client_id: &str, token: &str, query: &str) -
     let body = format!(
         "search \"{escaped}\";\
          fields id,name,summary,first_release_date,cover.image_id,platforms.abbreviation,platforms.name;\
-         limit 24;"
+         limit 50;"
     );
     let value: serde_json::Value = http
         .post("https://api.igdb.com/v4/games")
@@ -590,6 +602,22 @@ async fn api_me(State(st): State<AppState>, headers: HeaderMap) -> Response {
 #[derive(Deserialize)]
 struct SearchQuery {
     q: String,
+    /// Optional platform filter (abbreviation or name, e.g. "PS2"); blank = any.
+    #[serde(default)]
+    platform: String,
+}
+
+/// Case-insensitive check that an IGDB `platforms` display string (comma-joined
+/// abbreviations/names) covers the requested platform. An empty filter matches
+/// everything. Matches a whole comma-part exactly, or as a substring so "PS2"
+/// hits "PlayStation 2" only when the abbreviation is present (IGDB returns the
+/// abbreviation when it has one). Pure → unit-tested.
+fn platform_matches(platforms: &str, filter: &str) -> bool {
+    let f = filter.trim().to_ascii_lowercase();
+    if f.is_empty() {
+        return true;
+    }
+    platforms.split(',').map(|p| p.trim().to_ascii_lowercase()).any(|p| p == f || p.contains(&f))
 }
 
 async fn api_search(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<SearchQuery>) -> Response {
@@ -613,7 +641,13 @@ async fn api_search(State(st): State<AppState>, headers: HeaderMap, Query(q): Qu
         Err(e) => return json_error(StatusCode::BAD_GATEWAY, e.to_string()),
     };
     match igdb_search(&http, &client_id, &token, query).await {
-        Ok(results) => Json(serde_json::json!({"results": results})).into_response(),
+        Ok(results) => {
+            let filtered: Vec<SearchResult> = results
+                .into_iter()
+                .filter(|r| platform_matches(&r.platforms, &q.platform))
+                .collect();
+            Json(serde_json::json!({"results": filtered})).into_response()
+        }
         Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -752,6 +786,92 @@ async fn api_vote(State(st): State<AppState>, headers: HeaderMap, AxumPath(id): 
     add_vote(&st, id, &session).await
 }
 
+/// Clamp an incoming star value to the accepted 1..=5 range. Pure → unit-tested.
+fn clamp_stars(stars: i64) -> Option<u8> {
+    if (1..=5).contains(&stars) {
+        Some(stars as u8)
+    } else {
+        None
+    }
+}
+
+#[derive(Deserialize)]
+struct RateBody {
+    stars: i64,
+}
+
+/// Upsert the signed-in user's 1–5 star rating for a request (community game
+/// rating, one vote per user, changeable). Returns the fresh average + count so
+/// the UI can update without a full board refetch.
+async fn api_rate(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Json(body): Json<RateBody>,
+) -> Response {
+    let session = match require_session(&st, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let Some(stars) = clamp_stars(body.stars) else {
+        return json_error(StatusCode::BAD_REQUEST, "stars must be between 1 and 5");
+    };
+    let now = now();
+    let mut c = match st.db.get_conn().await {
+        Ok(c) => c,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    // Only rate a request that actually exists (no FK on the ratings table).
+    let exists: Option<u64> = match c
+        .exec_first("SELECT id FROM game_requests WHERE id = :r", params! {"r" => id})
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if exists.is_none() {
+        return json_error(StatusCode::NOT_FOUND, "no such request");
+    }
+
+    let res = c
+        .exec_drop(
+            "INSERT INTO request_ratings (request_id, user_id, stars, created_at, updated_at) \
+             VALUES (:r, :u, :s, :now, :now) \
+             ON DUPLICATE KEY UPDATE stars = :s, updated_at = :now",
+            params! {"r" => id, "u" => session.user_id, "s" => stars, "now" => now},
+        )
+        .await;
+    if let Err(e) = res {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    // Fresh aggregate for an immediate UI update.
+    let agg: Option<Row> = c
+        .exec_first(
+            "SELECT AVG(stars) AS a, COUNT(*) AS c FROM request_ratings WHERE request_id = :r",
+            params! {"r" => id},
+        )
+        .await
+        .unwrap_or(None);
+    let (rating_avg, rating_count) = match agg {
+        Some(mut row) => (
+            row.take::<f64, _>("a").unwrap_or(0.0),
+            row.take::<i64, _>("c").unwrap_or(0),
+        ),
+        None => (0.0, 0),
+    };
+
+    Json(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "myRating": stars,
+        "ratingAvg": rating_avg,
+        "ratingCount": rating_count,
+    }))
+    .into_response()
+}
+
 async fn api_list_requests(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let session = match require_session(&st, &headers).await {
         Ok(s) => s,
@@ -765,7 +885,10 @@ async fn api_list_requests(State(st): State<AppState>, headers: HeaderMap) -> Re
         .exec(
             "SELECT r.id, r.igdb_id, r.title, r.platform, r.cover_url, r.release_date, r.summary, \
                     r.requested_by_name, r.note, r.status, r.votes, r.created_at, \
-                    (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id AND v.user_id = :me) AS mine \
+                    (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id AND v.user_id = :me) AS mine, \
+                    (SELECT AVG(g.stars) FROM request_ratings g WHERE g.request_id = r.id) AS rating_avg, \
+                    (SELECT COUNT(*) FROM request_ratings g WHERE g.request_id = r.id) AS rating_count, \
+                    (SELECT g.stars FROM request_ratings g WHERE g.request_id = r.id AND g.user_id = :me) AS my_rating \
              FROM game_requests r \
              ORDER BY FIELD(r.status,'pending','approved','fulfilled','declined'), r.votes DESC, r.created_at ASC",
             params! {"me" => session.user_id},
@@ -791,6 +914,11 @@ async fn api_list_requests(State(st): State<AppState>, headers: HeaderMap) -> Re
             let votes: i64 = row.take("votes").unwrap_or(0);
             let created_at: i64 = row.take("created_at").unwrap_or(0);
             let mine: i64 = row.take("mine").unwrap_or(0);
+            // AVG() is DECIMAL/NULL in MariaDB; read as f64, default 0.0 (no ratings).
+            let rating_avg: f64 = row.take("rating_avg").unwrap_or(0.0);
+            let rating_count: i64 = row.take("rating_count").unwrap_or(0);
+            // my_rating is NULL when the caller hasn't rated → 0.
+            let my_rating: Option<i64> = row.take("my_rating").unwrap_or(None);
             serde_json::json!({
                 "id": id,
                 "igdbId": igdb_id,
@@ -805,6 +933,9 @@ async fn api_list_requests(State(st): State<AppState>, headers: HeaderMap) -> Re
                 "votes": votes,
                 "createdAt": created_at,
                 "votedByMe": mine > 0,
+                "ratingAvg": rating_avg,
+                "ratingCount": rating_count,
+                "myRating": my_rating.unwrap_or(0),
             })
         })
         .collect();
@@ -993,3 +1124,42 @@ async fn index_page() -> Html<&'static str> {
 }
 
 const INDEX_HTML: &str = include_str!("index.html");
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_stars, platform_matches};
+
+    #[test]
+    fn empty_platform_filter_matches_everything() {
+        assert!(platform_matches("PC, Switch", ""));
+        assert!(platform_matches("", "  "));
+    }
+
+    #[test]
+    fn platform_filter_matches_a_comma_part_case_insensitively() {
+        assert!(platform_matches("PC, Switch", "switch"));
+        assert!(platform_matches("PS2, PS3", "PS2"));
+        assert!(!platform_matches("PC, Switch", "PS2"));
+    }
+
+    #[test]
+    fn platform_filter_matches_as_substring() {
+        // Full platform name present (no abbreviation) still matches a fragment.
+        assert!(platform_matches("PlayStation 2", "PlayStation"));
+        assert!(!platform_matches("PlayStation 2", "Xbox"));
+    }
+
+    #[test]
+    fn clamp_stars_accepts_one_to_five() {
+        for s in 1..=5 {
+            assert_eq!(clamp_stars(s), Some(s as u8));
+        }
+    }
+
+    #[test]
+    fn clamp_stars_rejects_out_of_range() {
+        assert_eq!(clamp_stars(0), None);
+        assert_eq!(clamp_stars(6), None);
+        assert_eq!(clamp_stars(-3), None);
+    }
+}

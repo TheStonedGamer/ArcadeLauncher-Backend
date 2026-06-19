@@ -12,9 +12,9 @@ sharing the same MariaDB and the same launcher accounts.
 - **Shares the database** with `arcadelauncher-server` — authenticates against the
   same `admin_users` table (same usernames/passwords/TOTP) and reads IGDB
   credentials from the same `server_settings` table. No duplicated secrets.
-- **Owns three tables only**, created on startup by `ensure_schema`:
-  `game_requests`, `request_votes`, `request_sessions`. It never modifies the
-  main server's tables.
+- **Owns four tables only**, created on startup by `ensure_schema`:
+  `game_requests`, `request_votes`, `request_ratings`, `request_sessions`. It
+  never modifies the main server's tables.
 - **Own port** (`8723`) and its own browser session cookie (`arq_session`,
   30-day TTL, SHA-256-hashed token stored server-side).
 
@@ -27,10 +27,11 @@ sharing the same MariaDB and the same launcher accounts.
 | POST   | `/login`                      | —         | Form login (username, password, totp)|
 | POST   | `/logout`                     | session   | Clear session                        |
 | GET    | `/api/me`                     | —         | Current session info                 |
-| GET    | `/api/search?q=`              | session   | IGDB search (releases + cover art)   |
-| GET    | `/api/requests`               | session   | List the request board               |
+| GET    | `/api/search?q=&platform=`    | session   | IGDB search; optional `platform` filter (abbreviation/name, blank = any) |
+| GET    | `/api/requests`               | session   | List the board (incl. `ratingAvg`/`ratingCount`/`myRating`) |
 | POST   | `/api/requests`               | session   | Create a request (dupe → upvote)     |
 | POST   | `/api/requests/:id/vote`      | session   | Upvote                               |
+| POST   | `/api/requests/:id/rating`    | session   | Rate the game 1–5 stars (`{stars}`); one per user, changeable; returns fresh avg |
 | POST   | `/api/requests/:id/status`    | **admin** | Set pending/approved/fulfilled/declined |
 
 ## Configuration (environment)
