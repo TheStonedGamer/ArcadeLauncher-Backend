@@ -296,6 +296,62 @@ async fn session_from_headers(db: &Pool, headers: &HeaderMap) -> Option<Session>
     Some(Session { user_id, username, is_admin })
 }
 
+/// Resolve an `admin_users` row by id (used after a Bearer token maps to a
+/// `user_id`). Mirrors `find_user` but keyed on the numeric id.
+async fn find_user_by_id(db: &Pool, id: u64) -> Option<(String, bool)> {
+    let mut c = db.get_conn().await.ok()?;
+    let row: Option<Row> = c
+        .exec_first(
+            "SELECT username, is_admin FROM admin_users WHERE id = :id AND enabled = TRUE LIMIT 1",
+            params! {"id" => id},
+        )
+        .await
+        .ok()?;
+    let (username, is_admin): (String, bool) = mysql_async::from_row(row?);
+    Some((username, is_admin))
+}
+
+/// Resolve a session from an `Authorization: Bearer <token>` header, validating
+/// the token against the catalog server's `launcher_tokens` table (the SAME
+/// per-user token the launcher already holds after `session_login`). This lets
+/// the in-client board authenticate with the launcher's bearer token instead of
+/// a separate cookie login — no password re-entry, consistent with the rest of
+/// the client. The token is sha256-hashed before lookup, exactly as the catalog
+/// server stores and validates it.
+async fn session_from_bearer(db: &Pool, headers: &HeaderMap) -> Option<Session> {
+    let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let token = auth.strip_prefix("Bearer ").map(str::trim)?;
+    if token.is_empty() {
+        return None;
+    }
+    let hash = sha256_hex(token.as_bytes());
+    let mut c = db.get_conn().await.ok()?;
+    // user_id is nullable (the static service token has none); deserializing a
+    // NULL into Option<u64> yields None, so flatten covers both "no row" and
+    // "service token with no user".
+    let uid: Option<u64> = c
+        .exec_first(
+            "SELECT user_id FROM launcher_tokens WHERE token_hash = :h AND enabled = TRUE LIMIT 1",
+            params! {"h" => hash},
+        )
+        .await
+        .ok()
+        .flatten();
+    let uid = uid?;
+    let (username, is_admin) = find_user_by_id(db, uid).await?;
+    Some(Session { user_id: uid, username, is_admin })
+}
+
+/// The signed-in session for a request, accepting EITHER the `arq_session`
+/// cookie (the web UI) OR a launcher Bearer token (the in-client board). Cookie
+/// is tried first so the existing web flow is unchanged.
+async fn current_session(db: &Pool, headers: &HeaderMap) -> Option<Session> {
+    if let Some(s) = session_from_headers(db, headers).await {
+        return Some(s);
+    }
+    session_from_bearer(db, headers).await
+}
+
 async fn delete_session(db: &Pool, headers: &HeaderMap) {
     if let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
         if let Some(token) = raw.split(';').find_map(|kv| {
@@ -538,7 +594,7 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 async fn require_session(st: &AppState, headers: &HeaderMap) -> Result<Session, Response> {
-    session_from_headers(&st.db, headers)
+    current_session(&st.db, headers)
         .await
         .ok_or_else(|| json_error(StatusCode::UNAUTHORIZED, "not signed in"))
 }
@@ -588,7 +644,7 @@ async fn logout_post(State(st): State<AppState>, headers: HeaderMap) -> Response
 }
 
 async fn api_me(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    match session_from_headers(&st.db, &headers).await {
+    match current_session(&st.db, &headers).await {
         Some(s) => Json(serde_json::json!({
             "signedIn": true,
             "username": s.username,

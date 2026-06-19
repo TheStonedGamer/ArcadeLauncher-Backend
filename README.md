@@ -17,6 +17,12 @@ sharing the same MariaDB and the same launcher accounts.
   never modifies the main server's tables.
 - **Own port** (`8723`) and its own browser session cookie (`arq_session`,
   30-day TTL, SHA-256-hashed token stored server-side).
+- **Two ways to authenticate.** The web UI uses the `arq_session` cookie from a
+  form login. API clients may instead send `Authorization: Bearer <token>` using
+  the **launcher's** per-user token — it's validated against the catalog server's
+  shared `launcher_tokens` table, so the in-client board reuses the token the
+  launcher already holds (no separate login). The cookie is tried first; the
+  Bearer header is the fallback.
 
 ## Endpoints
 
@@ -26,7 +32,7 @@ sharing the same MariaDB and the same launcher accounts.
 | GET    | `/health`                     | —         | Liveness / version                   |
 | POST   | `/login`                      | —         | Form login (username, password, totp)|
 | POST   | `/logout`                     | session   | Clear session                        |
-| GET    | `/api/me`                     | —         | Current session info                 |
+| GET    | `/api/me`                     | cookie/bearer | Current session info             |
 | GET    | `/api/search?q=&platform=`    | session   | IGDB search; optional `platform` filter (abbreviation/name, blank = any) |
 | GET    | `/api/requests`               | session   | List the board (incl. `ratingAvg`/`ratingCount`/`myRating`) |
 | POST   | `/api/requests`               | session   | Create a request (dupe → upvote)     |
