@@ -488,9 +488,13 @@ fn now() -> i64 {
 // ── IGDB (reads credentials from the shared server_settings table) ───────────
 async fn setting_value(db: &Pool, key: &str) -> Result<Option<String>> {
     let mut c = db.get_conn().await?;
+    // The catalog server owns this table; its columns are setting_key /
+    // setting_value (NOT name / value). Querying the wrong column names raises a
+    // MariaDB "Unknown column" error that surfaced to the client as a 503 on
+    // search ("IGDB credentials are not configured").
     let row: Option<Row> = c
         .exec_first(
-            "SELECT value FROM server_settings WHERE name = :k LIMIT 1",
+            "SELECT setting_value FROM server_settings WHERE setting_key = :k LIMIT 1",
             params! {"k" => key},
         )
         .await?;
