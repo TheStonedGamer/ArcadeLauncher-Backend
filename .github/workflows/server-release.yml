@@ -1,9 +1,24 @@
 name: Server Release
 
-# Builds and publishes the backend server package from this repo's main branch.
+# Builds and publishes the server crate from the backend monorepo.
+#
+# Monorepo notes (vs the old standalone ArcadeLauncher-Server repo):
+#   * Path-filtered to crates/server/** so a requests-only change never bumps or
+#     rebuilds the server. The bot's VERSION-bump commit carries [skip actions]
+#     AND is guarded by the actor check below, so it can't loop.
+#   * VERSION now lives at crates/server/VERSION (still the source of truth for
+#     /api/health and the client<->server major.minor lockstep).
+#   * Build is workspace-scoped: `-p arcadelauncher-server`; the lockfile is the
+#     single root Cargo.lock.
+#   * The release is produced by THIS branch run (it bumps, tags, builds, and
+#     publishes in one job). The tag push only creates the ref — the paths filter
+#     means the tag event itself won't re-trigger a redundant build.
 on:
   push:
     branches: [main]
+    paths:
+      - "crates/server/**"
+      - ".github/workflows/server-release.yml"
     tags:
       - "server-v[0-9]*.[0-9]*.[0-9]*"
   workflow_dispatch:
@@ -11,20 +26,12 @@ on:
 permissions:
   contents: write
 
-# Opt every JavaScript action into the Node.js 24 runtime now, ahead of the
-# 2026-06-16 forced cutover that retires Node.js 20 on GitHub-hosted runners.
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
   package:
     name: Package Server
-    # Self-hosted Linux runner in the Proxmox CT (label `prox-pve`). Build runs
-    # natively on the runner (Debian 12 CT) — no Docker — so the toolchain is the
-    # CT's own. Build deps are apt-installed each run (runner user has passwordless
-    # sudo); Rust is provisioned by dtolnay/rust-toolchain. The Proxmox-specific
-    # `prox-pve` label keeps desktop-PC runners (generic `arcade-pve`) from ever
-    # grabbing a release build.
     runs-on: [self-hosted, prox-pve]
     if: github.ref_type == 'tag' || github.actor != 'github-actions[bot]'
 
@@ -45,7 +52,7 @@ jobs:
         run: |
           author="$(git log -1 --format='%an')"
           is_tag="${{ github.ref_type }}"
-          ver="$(tr -d '[:space:]' < VERSION)"
+          ver="$(tr -d '[:space:]' < crates/server/VERSION)"
           IFS='.' read -r major minor patch <<< "$ver"
 
           echo "Current version : $major.$minor.$patch"
@@ -65,8 +72,8 @@ jobs:
               echo "Bump type       : PATCH"
             fi
 
-            printf "%s.%s.%s" "$major" "$minor" "$patch" > VERSION
-            git add VERSION
+            printf "%s.%s.%s" "$major" "$minor" "$patch" > crates/server/VERSION
+            git add crates/server/VERSION
             git commit -m "chore: bump server version to $major.$minor.$patch [skip actions]"
             git push origin HEAD:main
           fi
@@ -96,20 +103,24 @@ jobs:
           cache-on-failure: true
           shared-key: server-release
 
-      - name: Build Rust server (native)
-        run: cargo build --release --locked
+      - name: Build Rust server (native, workspace-scoped)
+        run: cargo build --release --locked -p arcadelauncher-server
 
       - name: Package server tarball
         shell: bash
         run: |
-          mkdir -p dist package/ArcadeLauncher-Server-${{ steps.ver.outputs.VERSION }}
-          cp target/release/arcadelauncher-server package/ArcadeLauncher-Server-${{ steps.ver.outputs.VERSION }}/
-          cp README.md .gitignore VERSION Cargo.toml Cargo.lock package/ArcadeLauncher-Server-${{ steps.ver.outputs.VERSION }}/
-          cp -R src package/ArcadeLauncher-Server-${{ steps.ver.outputs.VERSION }}/
-          cp -R deploy package/ArcadeLauncher-Server-${{ steps.ver.outputs.VERSION }}/
-          chmod +x package/ArcadeLauncher-Server-${{ steps.ver.outputs.VERSION }}/arcadelauncher-server
-          chmod +x package/ArcadeLauncher-Server-${{ steps.ver.outputs.VERSION }}/deploy/install-linux.sh
-          tar -C package -czf dist/ArcadeLauncher-Server-${{ steps.ver.outputs.VERSION }}.tar.gz ArcadeLauncher-Server-${{ steps.ver.outputs.VERSION }}
+          V="${{ steps.ver.outputs.VERSION }}"
+          out="package/ArcadeLauncher-Server-$V"
+          mkdir -p dist "$out"
+          cp target/release/arcadelauncher-server "$out/"
+          # crate files live under crates/server/; the lockfile is the workspace root one.
+          cp crates/server/README.md crates/server/VERSION crates/server/Cargo.toml "$out/"
+          cp Cargo.lock .gitignore "$out/"
+          cp -R crates/server/src "$out/"
+          cp -R crates/server/deploy "$out/"
+          chmod +x "$out/arcadelauncher-server"
+          chmod +x "$out/deploy/install-linux.sh"
+          tar -C package -czf "dist/ArcadeLauncher-Server-$V.tar.gz" "ArcadeLauncher-Server-$V"
 
       - name: Upload server artifact
         uses: actions/upload-artifact@v4
