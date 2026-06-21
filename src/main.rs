@@ -909,14 +909,15 @@ async fn api_rate(
     // Fresh aggregate for an immediate UI update.
     let agg: Option<Row> = c
         .exec_first(
-            "SELECT AVG(stars) AS a, COUNT(*) AS c FROM request_ratings WHERE request_id = :r",
+            "SELECT CAST(AVG(stars) AS DOUBLE) AS a, COUNT(*) AS c FROM request_ratings WHERE request_id = :r",
             params! {"r" => id},
         )
         .await
         .unwrap_or(None);
     let (rating_avg, rating_count) = match agg {
         Some(mut row) => (
-            row.take::<f64, _>("a").unwrap_or(0.0),
+            // NULL avg (no ratings) read straight into f64 would panic; go via Option.
+            row.take::<Option<f64>, _>("a").unwrap_or(None).unwrap_or(0.0),
             row.take::<i64, _>("c").unwrap_or(0),
         ),
         None => (0.0, 0),
@@ -946,7 +947,7 @@ async fn api_list_requests(State(st): State<AppState>, headers: HeaderMap) -> Re
             "SELECT r.id, r.igdb_id, r.title, r.platform, r.cover_url, r.release_date, r.summary, \
                     r.requested_by_name, r.note, r.status, r.votes, r.created_at, \
                     (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id AND v.user_id = :me) AS mine, \
-                    (SELECT AVG(g.stars) FROM request_ratings g WHERE g.request_id = r.id) AS rating_avg, \
+                    (SELECT CAST(AVG(g.stars) AS DOUBLE) FROM request_ratings g WHERE g.request_id = r.id) AS rating_avg, \
                     (SELECT COUNT(*) FROM request_ratings g WHERE g.request_id = r.id) AS rating_count, \
                     (SELECT g.stars FROM request_ratings g WHERE g.request_id = r.id AND g.user_id = :me) AS my_rating \
              FROM game_requests r \
@@ -974,8 +975,11 @@ async fn api_list_requests(State(st): State<AppState>, headers: HeaderMap) -> Re
             let votes: i64 = row.take("votes").unwrap_or(0);
             let created_at: i64 = row.take("created_at").unwrap_or(0);
             let mine: i64 = row.take("mine").unwrap_or(0);
-            // AVG() is DECIMAL/NULL in MariaDB; read as f64, default 0.0 (no ratings).
-            let rating_avg: f64 = row.take("rating_avg").unwrap_or(0.0);
+            // AVG() is NULL in MariaDB when a request has no ratings. Reading a
+            // NULL straight into f64 PANICS (kills the worker → nginx 502), so
+            // read through Option<f64> and default to 0.0. (SQL also CASTs the
+            // AVG to DOUBLE so it isn't a DECIMAL.)
+            let rating_avg: f64 = row.take::<Option<f64>, _>("rating_avg").unwrap_or(None).unwrap_or(0.0);
             let rating_count: i64 = row.take("rating_count").unwrap_or(0);
             // my_rating is NULL when the caller hasn't rated → 0.
             let my_rating: Option<i64> = row.take("my_rating").unwrap_or(None);
