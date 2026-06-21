@@ -3,10 +3,7 @@ name = "arcadelauncher-requests"
 version = "1.0.0"
 edition = "2021"
 
-[profile.release]
-strip = true
-lto = "thin"
-codegen-units = 1
+# Release profile is defined once at the workspace root (../../Cargo.toml).
 
 [dependencies]
 anyhow = "1"

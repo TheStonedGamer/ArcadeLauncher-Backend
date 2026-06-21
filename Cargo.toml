@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/server",
+    "crates/requests",
+]
+
+# Hoisted from the two member crates (they were identical). In a Cargo
+# workspace, profiles are only honored at the workspace root — defining them
+# in member crates is ignored with a warning, so they live here now.
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
